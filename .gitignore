@@ -1,0 +1,16 @@
+## Visual Studio 暫存與建置輸出忽略清單
+.vs/
+bin/
+obj/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+*.ipch
+*.pdb
+*.ilk
+*.exp
+*.lib
+com_map.ini
+hook_log.txt
+logs/

@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Platforms>x86</Platforms>
+    <PlatformTarget>x86</PlatformTarget>
+    <RuntimeIdentifier>win-x86</RuntimeIdentifier>
+    <RootNamespace>ComRedirectUI</RootNamespace>
+    <AssemblyName>ComRedirectUI</AssemblyName>
+    <ApplicationIcon>..\ComPortMapper.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <OutputPath>..\bin\$(Configuration)\</OutputPath>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\ComPortMapper.ico" Link="ComPortMapper.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.IO.Ports" Version="8.0.0" />
+    <PackageReference Include="System.Management" Version="8.0.0" />
+  </ItemGroup>
+
+  <!-- 執行「發佈 (Publish)」時，確保自動建置（VS MSBuild 環境下）並將 32 位元 ComRedirect.dll 一併複製至發佈資料夾 -->
+  <Target Name="CopyNativeRedirectDllOnPublish" AfterTargets="Publish">
+    <PropertyGroup>
+      <_NativeDllCandidate>$(MSBuildProjectDirectory)\..\bin\$(Configuration)\ComRedirect.dll</_NativeDllCandidate>
+      <_NativeDllReleaseFallback>$(MSBuildProjectDirectory)\..\bin\Release\ComRedirect.dll</_NativeDllReleaseFallback>
+    </PropertyGroup>
+    <MSBuild Projects="$(MSBuildProjectDirectory)\..\ComRedirect\ComRedirect.vcxproj"
+             Properties="Configuration=$(Configuration);Platform=Win32"
+             Condition="!Exists('$(_NativeDllCandidate)') And '$(MSBuildRuntimeType)' == 'Full'" />
+    <Copy SourceFiles="$(_NativeDllCandidate)"
+          DestinationFolder="$(PublishDir)"
+          SkipUnchangedFiles="true"
+          Condition="Exists('$(_NativeDllCandidate)')" />
+    <Copy SourceFiles="$(_NativeDllReleaseFallback)"
+          DestinationFolder="$(PublishDir)"
+          SkipUnchangedFiles="true"
+          Condition="!Exists('$(_NativeDllCandidate)') And Exists('$(_NativeDllReleaseFallback)')" />
+  </Target>
+
+</Project>
