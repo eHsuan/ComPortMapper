@@ -1,5 +1,5 @@
-// ComRedirect - 32 位元 (x86) 免系統管理員權限 COM Port API 攔截與轉向 DLL
-// 採用靜態連結 (/MT) 與 MinHook 攔截 kernel32.dll 之 CreateFileW / CreateFileA
+// ComRedirect - 32 位元 (x86) 免系統管理員權限 COM Port API 攔截與子處理序連鎖注入 DLL
+// 採用靜態連結 (/MT) 與 MinHook 攔截 kernel32.dll 之 CreateFileW / CreateFileA / CreateProcessW / CreateProcessA
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -12,6 +12,7 @@
 #include <MinHook.h>
 
 #include <cstdio>
+#include <cstring>
 #include <cwctype>
 #include <string>
 #include <unordered_map>
@@ -19,7 +20,7 @@
 
 namespace
 {
-    // 原始 Win32 CreateFile 函式指標型別（32 位元必須明確標示 WINAPI / __stdcall）
+    // 原始 Win32 API 函式指標型別（32 位元必須明確標示 WINAPI / __stdcall）
     using CreateFileW_t = HANDLE(WINAPI*)(
         LPCWSTR lpFileName,
         DWORD dwDesiredAccess,
@@ -38,42 +39,80 @@ namespace
         DWORD dwFlagsAndAttributes,
         HANDLE hTemplateFile);
 
+    using CreateProcessW_t = BOOL(WINAPI*)(
+        LPCWSTR lpApplicationName,
+        LPWSTR lpCommandLine,
+        LPSECURITY_ATTRIBUTES lpProcessAttributes,
+        LPSECURITY_ATTRIBUTES lpThreadAttributes,
+        BOOL bInheritHandles,
+        DWORD dwCreationFlags,
+        LPVOID lpEnvironment,
+        LPCWSTR lpCurrentDirectory,
+        LPSTARTUPINFOW lpStartupInfo,
+        LPPROCESS_INFORMATION lpProcessInformation);
+
+    using CreateProcessA_t = BOOL(WINAPI*)(
+        LPCSTR lpApplicationName,
+        LPSTR lpCommandLine,
+        LPSECURITY_ATTRIBUTES lpProcessAttributes,
+        LPSECURITY_ATTRIBUTES lpThreadAttributes,
+        BOOL bInheritHandles,
+        DWORD dwCreationFlags,
+        LPVOID lpEnvironment,
+        LPCSTR lpCurrentDirectory,
+        LPSTARTUPINFOA lpStartupInfo,
+        LPPROCESS_INFORMATION lpProcessInformation);
+
     CreateFileW_t g_fpCreateFileW = nullptr;
     CreateFileA_t g_fpCreateFileA = nullptr;
+    CreateProcessW_t g_fpCreateProcessW = nullptr;
+    CreateProcessA_t g_fpCreateProcessA = nullptr;
 
-    // DLL 所在目錄下的設定檔與除錯紀錄目錄絕對路徑（logs\dd.log 每月循環覆蓋）
+    // DLL 自身模組控制代碼與基準路徑（不依賴目標程式目前工作目錄 CWD）
+    HMODULE g_hSelfModule = nullptr;
+    std::wstring g_selfDllPath;
+    std::wstring g_selfDllDir;
     std::wstring g_iniPath;
     std::wstring g_logsDir;
+    std::wstring g_logFilePath;
 
-    // 對應表（於 DLL_PROCESS_ATTACH 啟用 Hook 前一次性載入，執行期間唯讀，無競爭風險）
+    // 對應表與子處理序白名單（於 DLL_PROCESS_ATTACH 啟用 Hook 前一次性載入，執行期間唯讀，無競爭風險）
     // Key: 標準化大寫舊 COM 名稱（如 "COM14"）
     // Value: 標準化裝置路徑（如 "\\.\COM25"）
     std::unordered_map<std::wstring, std::wstring> g_comMapW;
     std::unordered_map<std::string, std::string> g_comMapA;
+    std::vector<std::wstring> g_childTargetsLower;
 
-    // 多執行緒寫入 logs\dd.log 的保護鎖與當日已驗證快取（於 g_logCs 鎖內存取）
+    // 多執行緒寫入獨立 Log 檔的保護鎖
     CRITICAL_SECTION g_logCs{};
     bool g_logCsInitialized = false;
     bool g_minHookInitialized = false;
-    WORD g_lastVerifiedLogYear = 0;
-    WORD g_lastVerifiedLogMonth = 0;
-    WORD g_lastVerifiedLogDay = 0;
 
-    // 執行緒區域重入保護計數器：
-    // 1. 防止 CreateFileA 底層轉呼叫 CreateFileW 時重複記錄 Log 或發生連鎖轉向 (如 COM14 -> COM15 -> COM16)
-    // 2. 防止寫入 logs\dd.log 時觸發自身 Hook 遞迴
-    thread_local int g_hookDepth = 0;
+    // 執行緒區域重入保護：
+    // 1. g_fileHookDepth：防止 CreateFileA 底層轉呼叫 CreateFileW 重複記錄或連鎖轉向，以及防止寫 Log 遞迴
+    // 2. g_inCreateProcessHook：防止 CreateProcessA 底層轉呼叫 CreateProcessW 重複注入子處理序
+    thread_local int g_fileHookDepth = 0;
+    thread_local bool g_inCreateProcessHook = false;
 
-    class ScopedHookGuard
+    class ScopedFileHookGuard
     {
     public:
-        ScopedHookGuard() noexcept { ++g_hookDepth; }
-        ~ScopedHookGuard() noexcept { --g_hookDepth; }
-        ScopedHookGuard(const ScopedHookGuard&) = delete;
-        ScopedHookGuard& operator=(const ScopedHookGuard&) = delete;
+        ScopedFileHookGuard() noexcept { ++g_fileHookDepth; }
+        ~ScopedFileHookGuard() noexcept { --g_fileHookDepth; }
+        ScopedFileHookGuard(const ScopedFileHookGuard&) = delete;
+        ScopedFileHookGuard& operator=(const ScopedFileHookGuard&) = delete;
     };
 
-    // 將寬字串轉為 UTF-8（供寫入 logs\dd.log 使用）
+    class ScopedCreateProcessGuard
+    {
+    public:
+        ScopedCreateProcessGuard() noexcept { g_inCreateProcessHook = true; }
+        ~ScopedCreateProcessGuard() noexcept { g_inCreateProcessHook = false; }
+        ScopedCreateProcessGuard(const ScopedCreateProcessGuard&) = delete;
+        ScopedCreateProcessGuard& operator=(const ScopedCreateProcessGuard&) = delete;
+    };
+
+    // 將寬字串轉為 UTF-8（供寫入 Logs\hook_log_<ExeName>_<PID>.txt 使用）
     std::string WideToUtf8(const std::wstring& wide)
     {
         if (wide.empty())
@@ -92,7 +131,7 @@ namespace
         return utf8;
     }
 
-    // 將 ANSI 字串轉為寬字串（僅用於將 CreateFileA 參數安全寫入 Log）
+    // 將 ANSI 字串轉為寬字串（供 CreateFileA / CreateProcessA 參數比對與 Log 紀錄使用）
     std::wstring AnsiToWide(const char* ansi)
     {
         if (ansi == nullptr || ansi[0] == '\0')
@@ -114,10 +153,90 @@ namespace
         return wide;
     }
 
-    // 執行緒安全的除錯 Log 寫入函式（儲存於 logs\dd.log，每月循環覆蓋；任何寫檔錯誤皆靜默略過，且完整保留呼叫端的 LastError）
+    // 將寬字串轉為小寫（供不分大小寫子字串比對使用）
+    std::wstring ToLowerWide(const std::wstring& input)
+    {
+        std::wstring lowered;
+        lowered.reserve(input.size());
+        for (wchar_t ch : input)
+        {
+            lowered.push_back(static_cast<wchar_t>(::towlower(ch)));
+        }
+        return lowered;
+    }
+
+    // 取得指定模組完整絕對路徑（傳入 nullptr 時取得目前宿主 .exe 完整路徑）
+    std::wstring GetModuleFullPath(HMODULE hModule)
+    {
+        std::wstring buffer(MAX_PATH, L'\0');
+        while (true)
+        {
+            DWORD len = ::GetModuleFileNameW(hModule, &buffer[0], static_cast<DWORD>(buffer.size()));
+            if (len == 0)
+            {
+                return std::wstring();
+            }
+            if (len < buffer.size() - 1)
+            {
+                buffer.resize(len);
+                return buffer;
+            }
+            if (buffer.size() >= 32768)
+            {
+                return std::wstring();
+            }
+            buffer.resize(buffer.size() * 2, L'\0');
+        }
+    }
+
+    // 擷取目錄路徑（結尾含 '\'）
+    std::wstring ExtractDirectoryWithSlash(const std::wstring& fullPath)
+    {
+        const size_t pos = fullPath.find_last_of(L"\\/");
+        if (pos == std::wstring::npos)
+        {
+            return std::wstring();
+        }
+        return fullPath.substr(0, pos + 1);
+    }
+
+    // 擷取目前宿主執行檔名稱（去路徑與 .exe 副檔名，並清理不合法檔名字元）
+    std::wstring GetCurrentExeBaseName()
+    {
+        const std::wstring exeFullPath = GetModuleFullPath(nullptr);
+        if (exeFullPath.empty())
+        {
+            return L"unknown";
+        }
+
+        const size_t slashPos = exeFullPath.find_last_of(L"\\/");
+        std::wstring fileName = (slashPos == std::wstring::npos) ? exeFullPath : exeFullPath.substr(slashPos + 1);
+
+        if (fileName.size() > 4)
+        {
+            const std::wstring ext = ToLowerWide(fileName.substr(fileName.size() - 4));
+            if (ext == L".exe")
+            {
+                fileName.resize(fileName.size() - 4);
+            }
+        }
+
+        for (wchar_t& ch : fileName)
+        {
+            if (ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' ||
+                ch == L'?' || ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|')
+            {
+                ch = L'_';
+            }
+        }
+
+        return fileName.empty() ? L"unknown" : fileName;
+    }
+
+    // 執行緒安全的除錯 Log 寫入函式（每處理序獨立寫入 Logs\hook_log_<ExeName>_<PID>.txt；完整保留呼叫端 LastError）
     void WriteLog(const wchar_t* level, const std::wstring& message) noexcept
     {
-        if (!g_logCsInitialized || g_logsDir.empty())
+        if (!g_logCsInitialized || g_logFilePath.empty())
         {
             return;
         }
@@ -125,7 +244,7 @@ namespace
         const DWORD savedLastError = ::GetLastError();
         try
         {
-            ScopedHookGuard guard;
+            ScopedFileHookGuard guard;
 
             SYSTEMTIME st{};
             ::GetLocalTime(&st);
@@ -146,59 +265,22 @@ namespace
             const std::string utf8Bytes = WideToUtf8(fullLine);
             if (!utf8Bytes.empty())
             {
-                wchar_t dayFileName[16]{};
-                std::swprintf(dayFileName, sizeof(dayFileName) / sizeof(wchar_t), L"%02u.log", st.wDay);
-                const std::wstring dailyLogPath = g_logsDir + L"\\" + dayFileName;
-
                 ::EnterCriticalSection(&g_logCs);
 
-                // 同日附加、跨月（或跨年）既有 dd.log 自動清空覆蓋
-                bool needOverwrite = false;
-                if (g_lastVerifiedLogYear != st.wYear ||
-                    g_lastVerifiedLogMonth != st.wMonth ||
-                    g_lastVerifiedLogDay != st.wDay)
-                {
-                    ::CreateDirectoryW(g_logsDir.c_str(), nullptr);
-
-                    WIN32_FILE_ATTRIBUTE_DATA fad{};
-                    if (::GetFileAttributesExW(dailyLogPath.c_str(), GetFileExInfoStandard, &fad) &&
-                        (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
-                    {
-                        FILETIME localFt{};
-                        SYSTEMTIME fileSt{};
-                        if (::FileTimeToLocalFileTime(&fad.ftLastWriteTime, &localFt) &&
-                            ::FileTimeToSystemTime(&localFt, &fileSt))
-                        {
-                            if (fileSt.wYear != st.wYear ||
-                                fileSt.wMonth != st.wMonth ||
-                                fileSt.wDay != st.wDay)
-                            {
-                                needOverwrite = true;
-                            }
-                        }
-                    }
-                }
-
-                // 優先透過未掛鉤之原始函式指標開檔
                 CreateFileW_t openFn = (g_fpCreateFileW != nullptr) ? g_fpCreateFileW : &::CreateFileW;
                 HANDLE hFile = openFn(
-                    dailyLogPath.c_str(),
-                    needOverwrite ? GENERIC_WRITE : FILE_APPEND_DATA,
+                    g_logFilePath.c_str(),
+                    FILE_APPEND_DATA,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     nullptr,
-                    needOverwrite ? CREATE_ALWAYS : OPEN_ALWAYS,
+                    OPEN_ALWAYS,
                     FILE_ATTRIBUTE_NORMAL,
                     nullptr);
 
                 if (hFile != INVALID_HANDLE_VALUE)
                 {
-                    g_lastVerifiedLogYear = st.wYear;
-                    g_lastVerifiedLogMonth = st.wMonth;
-                    g_lastVerifiedLogDay = st.wDay;
-
-                    // 若為新建空白或剛清空覆蓋的檔案，寫入 UTF-8 BOM 方便記事本正確辨識中文
                     LARGE_INTEGER fileSize{};
-                    if (needOverwrite || (::GetFileSizeEx(hFile, &fileSize) && fileSize.QuadPart == 0))
+                    if (::GetFileSizeEx(hFile, &fileSize) && fileSize.QuadPart == 0)
                     {
                         static const unsigned char kUtf8Bom[3] = { 0xEF, 0xBB, 0xBF };
                         DWORD bomWritten = 0;
@@ -225,37 +307,6 @@ namespace
         ::SetLastError(savedLastError);
     }
 
-    // 透過 GetModuleFileNameW(hModule, ...) 取得 DLL 自身所在資料夾（結尾含 '\'）
-    std::wstring GetDllDirectoryPath(HMODULE hModule)
-    {
-        std::wstring buffer(MAX_PATH, L'\0');
-        while (true)
-        {
-            DWORD len = ::GetModuleFileNameW(hModule, &buffer[0], static_cast<DWORD>(buffer.size()));
-            if (len == 0)
-            {
-                return std::wstring();
-            }
-            if (len < buffer.size() - 1)
-            {
-                buffer.resize(len);
-                break;
-            }
-            if (buffer.size() >= 32768)
-            {
-                return std::wstring();
-            }
-            buffer.resize(buffer.size() * 2, L'\0');
-        }
-
-        const size_t pos = buffer.find_last_of(L"\\/");
-        if (pos == std::wstring::npos)
-        {
-            return std::wstring();
-        }
-        return buffer.substr(0, pos + 1);
-    }
-
     // 嚴格驗證並擷取 COM Port 標準名稱（寬字元版）
     // 僅接受 "COM<正整數>" 或 "\\.\COM<正整數>"（不分大小寫），拒絕 "COM14.txt" 或一般檔案路徑
     bool TryExtractCanonicalComW(LPCWSTR lpFileName, std::wstring& outCanonicalCom)
@@ -279,7 +330,6 @@ namespace
         }
         p += 3;
 
-        // 必須緊接至少 1 位數字（不可為前導 0、不可含副檔名或其他字元）
         if (*p < L'1' || *p > L'9')
         {
             return false;
@@ -382,13 +432,43 @@ namespace
         return ::_wcsicmp(a.c_str(), b) == 0;
     }
 
-    // 直接使用純 kernel32 檔案 API 讀取並解析 com_map.ini 的 [Mapping] 區段
-    // 優點：同時相容 UTF-16 LE (WritePrivateProfileStringW 寫入格式) 與 UTF-8 / ANSI，
+    // 解析以逗號分隔的子處理序關鍵字清單（轉小寫、去空白、忽略空項目）
+    void ParseChildProcessTargets(const std::wstring& rawTargets)
+    {
+        g_childTargetsLower.clear();
+
+        size_t start = 0;
+        while (start <= rawTargets.size())
+        {
+            size_t commaPos = rawTargets.find(L',', start);
+            std::wstring token;
+            if (commaPos == std::wstring::npos)
+            {
+                token = rawTargets.substr(start);
+                start = rawTargets.size() + 1;
+            }
+            else
+            {
+                token = rawTargets.substr(start, commaPos - start);
+                start = commaPos + 1;
+            }
+
+            token = ToLowerWide(TrimWide(token));
+            if (!token.empty())
+            {
+                g_childTargetsLower.push_back(token);
+            }
+        }
+    }
+
+    // 直接使用純 kernel32 檔案 API 讀取並解析 com_map.ini 的 [Mapping] 與 [ChildProcess] 區段
+    // 優點：同時相容 UTF-16 LE (WritePrivateProfileStringW) 與 UTF-8 / ANSI，
     // 且完全不觸碰登錄檔 IniFileMapping 或外部 DLL，徹底避免 DllMain Loader Lock 死結風險
-    void LoadComMappingsFromIni()
+    void LoadConfigFromIni()
     {
         g_comMapW.clear();
         g_comMapA.clear();
+        g_childTargetsLower.clear();
 
         HANDLE hFile = ::CreateFileW(
             g_iniPath.c_str(),
@@ -430,7 +510,6 @@ namespace
         std::wstring content;
         if (rawBytes.size() >= 2 && rawBytes[0] == 0xFF && rawBytes[1] == 0xFE)
         {
-            // UTF-16 LE BOM
             const size_t wcharCount = (rawBytes.size() - 2) / sizeof(wchar_t);
             content.resize(wcharCount);
             if (wcharCount > 0)
@@ -470,7 +549,14 @@ namespace
 
         WriteLog(L"INFO", L"成功讀取設定檔: " + g_iniPath);
 
-        bool inMappingSection = false;
+        enum class IniSection
+        {
+            None,
+            Mapping,
+            ChildProcess
+        };
+
+        IniSection currentSection = IniSection::None;
         size_t lineStart = 0;
         while (lineStart <= content.size())
         {
@@ -491,7 +577,6 @@ namespace
                 }
             }
 
-            // 移除可能嵌入的 '\0' 並修剪空白
             const size_t nullPos = line.find(L'\0');
             if (nullPos != std::wstring::npos)
             {
@@ -507,11 +592,22 @@ namespace
             if (line.front() == L'[' && line.back() == L']')
             {
                 std::wstring sectionName = TrimWide(line.substr(1, line.size() - 2));
-                inMappingSection = EqualsIgnoreCaseW(sectionName, L"Mapping");
+                if (EqualsIgnoreCaseW(sectionName, L"Mapping"))
+                {
+                    currentSection = IniSection::Mapping;
+                }
+                else if (EqualsIgnoreCaseW(sectionName, L"ChildProcess"))
+                {
+                    currentSection = IniSection::ChildProcess;
+                }
+                else
+                {
+                    currentSection = IniSection::None;
+                }
                 continue;
             }
 
-            if (!inMappingSection)
+            if (currentSection == IniSection::None)
             {
                 continue;
             }
@@ -522,32 +618,59 @@ namespace
                 continue;
             }
 
-            const std::wstring rawOld = TrimWide(line.substr(0, eqPos));
-            const std::wstring rawNew = TrimWide(line.substr(eqPos + 1));
+            const std::wstring rawKey = TrimWide(line.substr(0, eqPos));
+            const std::wstring rawVal = TrimWide(line.substr(eqPos + 1));
 
-            std::wstring canonicalOldW;
-            std::wstring canonicalNewW;
-            if (!TryExtractCanonicalComW(rawOld.c_str(), canonicalOldW) ||
-                !TryExtractCanonicalComW(rawNew.c_str(), canonicalNewW))
+            if (currentSection == IniSection::Mapping)
             {
-                WriteLog(L"WARN", L"略過無效的 COM 對應設定行: " + line);
-                continue;
+                std::wstring canonicalOldW;
+                std::wstring canonicalNewW;
+                if (!TryExtractCanonicalComW(rawKey.c_str(), canonicalOldW) ||
+                    !TryExtractCanonicalComW(rawVal.c_str(), canonicalNewW))
+                {
+                    WriteLog(L"WARN", L"略過無效的 COM 對應設定行: " + line);
+                    continue;
+                }
+
+                const std::wstring targetDeviceW = L"\\\\.\\" + canonicalNewW;
+                const std::string canonicalOldA = WideToUtf8(canonicalOldW);
+                const std::string targetDeviceA = WideToUtf8(targetDeviceW);
+
+                g_comMapW[canonicalOldW] = targetDeviceW;
+                g_comMapA[canonicalOldA] = targetDeviceA;
+
+                WriteLog(L"INFO", L"載入對應規則: " + canonicalOldW + L" -> " + targetDeviceW);
             }
-
-            // 統一轉換為標準裝置格式 "\\.\COMxx"，確保 COM10 以上能正常開啟
-            const std::wstring targetDeviceW = L"\\\\.\\" + canonicalNewW;
-            const std::string canonicalOldA = WideToUtf8(canonicalOldW);
-            const std::string targetDeviceA = WideToUtf8(targetDeviceW);
-
-            g_comMapW[canonicalOldW] = targetDeviceW;
-            g_comMapA[canonicalOldA] = targetDeviceA;
-
-            WriteLog(L"INFO", L"載入對應規則: " + canonicalOldW + L" -> " + targetDeviceW);
+            else if (currentSection == IniSection::ChildProcess)
+            {
+                if (EqualsIgnoreCaseW(rawKey, L"Targets"))
+                {
+                    ParseChildProcessTargets(rawVal);
+                }
+            }
         }
 
         if (g_comMapW.empty())
         {
             WriteLog(L"WARN", L"[Mapping] 區段中沒有任何有效的 COM Port 對應規則");
+        }
+
+        if (g_childTargetsLower.empty())
+        {
+            WriteLog(L"INFO", L"[ChildProcess] 未設定子處理序白名單（Targets 為空），將不進行子處理序連鎖注入");
+        }
+        else
+        {
+            std::wstring joined;
+            for (size_t i = 0; i < g_childTargetsLower.size(); ++i)
+            {
+                if (i > 0)
+                {
+                    joined += L", ";
+                }
+                joined += g_childTargetsLower[i];
+            }
+            WriteLog(L"INFO", L"載入子處理序連鎖注入白名單: [" + joined + L"]");
         }
     }
 
@@ -574,6 +697,162 @@ namespace
         return std::wstring(buf);
     }
 
+    // 判斷即將建立的子處理序是否命中白名單關鍵字（不分大小寫子字串比對）
+    bool ShouldInjectChildProcess(const std::wstring& appName, const std::wstring& cmdLine)
+    {
+        if (g_childTargetsLower.empty())
+        {
+            return false;
+        }
+
+        const std::wstring appLower = ToLowerWide(appName);
+        const std::wstring cmdLower = ToLowerWide(cmdLine);
+
+        for (const std::wstring& keyword : g_childTargetsLower)
+        {
+            if ((!appLower.empty() && appLower.find(keyword) != std::wstring::npos) ||
+                (!cmdLower.empty() && cmdLower.find(keyword) != std::wstring::npos))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 將自身 ComRedirect.dll 遠端注入至剛以 CREATE_SUSPENDED 建立的 32 位元子處理序
+    // 注意：絕不關閉 hChildProcess，該控制代碼所有權屬於原 CreateProcess 呼叫端
+    bool InjectSelfIntoChildProcess(HANDLE hChildProcess, std::wstring& outDetail) noexcept
+    {
+        try
+        {
+            if (hChildProcess == nullptr || g_selfDllPath.empty())
+            {
+                outDetail = L"略過注入（子處理序控制代碼或自身 DLL 路徑無效）";
+                return false;
+            }
+
+            // 1. 透過 IsWow64Process 確認子處理序與目前處理序位元數一致（僅注入 32 位元子處理序）
+            BOOL selfIsWow64 = FALSE;
+            BOOL childIsWow64 = FALSE;
+            if (!::IsWow64Process(::GetCurrentProcess(), &selfIsWow64) ||
+                !::IsWow64Process(hChildProcess, &childIsWow64))
+            {
+                DWORD err = ::GetLastError();
+                outDetail = L"IsWow64Process 檢查失敗 (GetLastError=" + std::to_wstring(err) + L")";
+                return false;
+            }
+
+            if (selfIsWow64 != childIsWow64)
+            {
+                outDetail = L"略過注入（子處理序為 64 位元，與 32 位元 DLL 位元數不符）";
+                return false;
+            }
+
+            // 2. VirtualAllocEx 配置遠端記憶體並寫入自身 ComRedirect.dll 完整絕對路徑
+            const SIZE_T pathBytes = (g_selfDllPath.size() + 1) * sizeof(wchar_t);
+            LPVOID remoteMem = ::VirtualAllocEx(
+                hChildProcess,
+                nullptr,
+                pathBytes,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE);
+            if (remoteMem == nullptr)
+            {
+                DWORD err = ::GetLastError();
+                outDetail = L"VirtualAllocEx 失敗 (GetLastError=" + std::to_wstring(err) + L")";
+                return false;
+            }
+
+            SIZE_T bytesWritten = 0;
+            if (!::WriteProcessMemory(hChildProcess, remoteMem, g_selfDllPath.c_str(), pathBytes, &bytesWritten) ||
+                bytesWritten != pathBytes)
+            {
+                DWORD err = ::GetLastError();
+                ::VirtualFreeEx(hChildProcess, remoteMem, 0, MEM_RELEASE);
+                outDetail = L"WriteProcessMemory 失敗 (GetLastError=" + std::to_wstring(err) + L")";
+                return false;
+            }
+
+            // 3. 取得 kernel32!LoadLibraryW 位址並建立遠端執行緒載入 DLL
+            HMODULE hKernel32 = ::GetModuleHandleW(L"kernel32.dll");
+            LPVOID pLoadLibraryW = (hKernel32 != nullptr)
+                ? reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "LoadLibraryW"))
+                : nullptr;
+            if (pLoadLibraryW == nullptr)
+            {
+                DWORD err = ::GetLastError();
+                ::VirtualFreeEx(hChildProcess, remoteMem, 0, MEM_RELEASE);
+                outDetail = L"取得 LoadLibraryW 位址失敗 (GetLastError=" + std::to_wstring(err) + L")";
+                return false;
+            }
+
+            HANDLE hRemoteThread = ::CreateRemoteThread(
+                hChildProcess,
+                nullptr,
+                0,
+                reinterpret_cast<LPTHREAD_START_ROUTINE>(pLoadLibraryW),
+                remoteMem,
+                0,
+                nullptr);
+            if (hRemoteThread == nullptr)
+            {
+                DWORD err = ::GetLastError();
+                ::VirtualFreeEx(hChildProcess, remoteMem, 0, MEM_RELEASE);
+                outDetail = L"CreateRemoteThread 失敗 (GetLastError=" + std::to_wstring(err) + L")";
+                return false;
+            }
+
+            // 4. 等待子處理序載入 DLL 完成（最多 5 秒避免卡死），隨後釋放遠端記憶體並關閉 hRemoteThread
+            DWORD waitRes = ::WaitForSingleObject(hRemoteThread, 5000);
+            bool injectedOk = false;
+            if (waitRes == WAIT_OBJECT_0)
+            {
+                DWORD remoteMod = 0;
+                if (::GetExitCodeThread(hRemoteThread, &remoteMod))
+                {
+                    if (remoteMod != 0)
+                    {
+                        wchar_t hexBuf[64]{};
+                        std::swprintf(hexBuf, sizeof(hexBuf) / sizeof(wchar_t), L"注入成功 (HMODULE=0x%08X)", remoteMod);
+                        outDetail = hexBuf;
+                        injectedOk = true;
+                    }
+                    else
+                    {
+                        outDetail = L"注入失敗（子處理序 LoadLibraryW 回傳 0）";
+                    }
+                }
+                else
+                {
+                    DWORD err = ::GetLastError();
+                    outDetail = L"GetExitCodeThread 失敗 (GetLastError=" + std::to_wstring(err) + L")";
+                }
+            }
+            else if (waitRes == WAIT_TIMEOUT)
+            {
+                outDetail = L"等待子處理序載入 DLL 逾時 (5000ms)";
+            }
+            else
+            {
+                DWORD err = ::GetLastError();
+                outDetail = L"WaitForSingleObject 失敗 (GetLastError=" + std::to_wstring(err) + L")";
+            }
+
+            // 僅在確認遠端執行緒已結束 (WAIT_OBJECT_0) 時才釋放遠端路徑記憶體，避免逾時後造成 Use-After-Free
+            if (waitRes == WAIT_OBJECT_0)
+            {
+                ::VirtualFreeEx(hChildProcess, remoteMem, 0, MEM_RELEASE);
+            }
+            ::CloseHandle(hRemoteThread);
+            return injectedOk;
+        }
+        catch (...)
+        {
+            outDetail = L"注入過程發生未預期例外";
+            return false;
+        }
+    }
+
     // CreateFileW 攔截處理函式
     HANDLE WINAPI DetourCreateFileW(
         LPCWSTR lpFileName,
@@ -584,8 +863,7 @@ namespace
         DWORD dwFlagsAndAttributes,
         HANDLE hTemplateFile)
     {
-        // 若此執行緒已處於上層 Hook（如 CreateFileA 轉呼叫 CreateFileW），直接放行避免重複記錄與連鎖轉向
-        if (g_hookDepth > 0)
+        if (g_fileHookDepth > 0)
         {
             return g_fpCreateFileW(
                 lpFileName,
@@ -603,7 +881,7 @@ namespace
             const auto it = g_comMapW.find(canonicalCom);
             if (it != g_comMapW.end())
             {
-                ScopedHookGuard guard;
+                ScopedFileHookGuard guard;
                 const std::wstring& redirectedPath = it->second;
 
                 HANDLE hResult = g_fpCreateFileW(
@@ -648,7 +926,7 @@ namespace
         DWORD dwFlagsAndAttributes,
         HANDLE hTemplateFile)
     {
-        if (g_hookDepth > 0)
+        if (g_fileHookDepth > 0)
         {
             return g_fpCreateFileA(
                 lpFileName,
@@ -666,7 +944,7 @@ namespace
             const auto it = g_comMapA.find(canonicalCom);
             if (it != g_comMapA.end())
             {
-                ScopedHookGuard guard;
+                ScopedFileHookGuard guard;
                 const std::string& redirectedPathA = it->second;
 
                 HANDLE hResult = g_fpCreateFileA(
@@ -703,44 +981,203 @@ namespace
             hTemplateFile);
     }
 
+    // CreateProcessW 攔截處理函式（子處理序連鎖注入）
+    BOOL WINAPI DetourCreateProcessW(
+        LPCWSTR lpApplicationName,
+        LPWSTR lpCommandLine,
+        LPSECURITY_ATTRIBUTES lpProcessAttributes,
+        LPSECURITY_ATTRIBUTES lpThreadAttributes,
+        BOOL bInheritHandles,
+        DWORD dwCreationFlags,
+        LPVOID lpEnvironment,
+        LPCWSTR lpCurrentDirectory,
+        LPSTARTUPINFOW lpStartupInfo,
+        LPPROCESS_INFORMATION lpProcessInformation)
+    {
+        if (g_inCreateProcessHook)
+        {
+            return g_fpCreateProcessW(
+                lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
+                bInheritHandles, dwCreationFlags, lpEnvironment, lpCurrentDirectory,
+                lpStartupInfo, lpProcessInformation);
+        }
+
+        const std::wstring appNameW = (lpApplicationName != nullptr) ? std::wstring(lpApplicationName) : std::wstring();
+        const std::wstring cmdLineW = (lpCommandLine != nullptr) ? std::wstring(lpCommandLine) : std::wstring();
+
+        if (!ShouldInjectChildProcess(appNameW, cmdLineW))
+        {
+            return g_fpCreateProcessW(
+                lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
+                bInheritHandles, dwCreationFlags, lpEnvironment, lpCurrentDirectory,
+                lpStartupInfo, lpProcessInformation);
+        }
+
+        ScopedCreateProcessGuard guard;
+        const bool alreadySuspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
+
+        BOOL created = g_fpCreateProcessW(
+            lpApplicationName,
+            lpCommandLine,
+            lpProcessAttributes,
+            lpThreadAttributes,
+            bInheritHandles,
+            dwCreationFlags | CREATE_SUSPENDED,
+            lpEnvironment,
+            lpCurrentDirectory,
+            lpStartupInfo,
+            lpProcessInformation);
+
+        const DWORD createErr = ::GetLastError();
+
+        if (created != FALSE && lpProcessInformation != nullptr)
+        {
+            std::wstring injectDetail;
+            InjectSelfIntoChildProcess(lpProcessInformation->hProcess, injectDetail);
+
+            // 無論注入成功或失敗，只要呼叫端原本未帶 CREATE_SUSPENDED，必須放行子處理序主執行緒
+            if (!alreadySuspended && lpProcessInformation->hThread != nullptr)
+            {
+                ::ResumeThread(lpProcessInformation->hThread);
+            }
+
+            WriteLog(
+                L"PROC",
+                L"[CreateProcessW] 攔截子處理序: PID=" + std::to_wstring(lpProcessInformation->dwProcessId) +
+                L" | App=\"" + appNameW + L"\" | Cmd=\"" + cmdLineW + L"\" | " + injectDetail);
+        }
+        else if (created == FALSE)
+        {
+            WriteLog(
+                L"PROC",
+                L"[CreateProcessW] 建立目標子處理序失敗: App=\"" + appNameW +
+                L"\" | Cmd=\"" + cmdLineW + L"\" | GetLastError=" + std::to_wstring(createErr));
+        }
+
+        ::SetLastError(createErr);
+        return created;
+    }
+
+    // CreateProcessA 攔截處理函式（子處理序連鎖注入）
+    BOOL WINAPI DetourCreateProcessA(
+        LPCSTR lpApplicationName,
+        LPSTR lpCommandLine,
+        LPSECURITY_ATTRIBUTES lpProcessAttributes,
+        LPSECURITY_ATTRIBUTES lpThreadAttributes,
+        BOOL bInheritHandles,
+        DWORD dwCreationFlags,
+        LPVOID lpEnvironment,
+        LPCSTR lpCurrentDirectory,
+        LPSTARTUPINFOA lpStartupInfo,
+        LPPROCESS_INFORMATION lpProcessInformation)
+    {
+        if (g_inCreateProcessHook)
+        {
+            return g_fpCreateProcessA(
+                lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
+                bInheritHandles, dwCreationFlags, lpEnvironment, lpCurrentDirectory,
+                lpStartupInfo, lpProcessInformation);
+        }
+
+        const std::wstring appNameW = AnsiToWide(lpApplicationName);
+        const std::wstring cmdLineW = AnsiToWide(lpCommandLine);
+
+        if (!ShouldInjectChildProcess(appNameW, cmdLineW))
+        {
+            return g_fpCreateProcessA(
+                lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
+                bInheritHandles, dwCreationFlags, lpEnvironment, lpCurrentDirectory,
+                lpStartupInfo, lpProcessInformation);
+        }
+
+        ScopedCreateProcessGuard guard;
+        const bool alreadySuspended = (dwCreationFlags & CREATE_SUSPENDED) != 0;
+
+        BOOL created = g_fpCreateProcessA(
+            lpApplicationName,
+            lpCommandLine,
+            lpProcessAttributes,
+            lpThreadAttributes,
+            bInheritHandles,
+            dwCreationFlags | CREATE_SUSPENDED,
+            lpEnvironment,
+            lpCurrentDirectory,
+            lpStartupInfo,
+            lpProcessInformation);
+
+        const DWORD createErr = ::GetLastError();
+
+        if (created != FALSE && lpProcessInformation != nullptr)
+        {
+            std::wstring injectDetail;
+            InjectSelfIntoChildProcess(lpProcessInformation->hProcess, injectDetail);
+
+            // 無論注入成功或失敗，只要呼叫端原本未帶 CREATE_SUSPENDED，必須放行子處理序主執行緒
+            if (!alreadySuspended && lpProcessInformation->hThread != nullptr)
+            {
+                ::ResumeThread(lpProcessInformation->hThread);
+            }
+
+            WriteLog(
+                L"PROC",
+                L"[CreateProcessA] 攔截子處理序: PID=" + std::to_wstring(lpProcessInformation->dwProcessId) +
+                L" | App=\"" + appNameW + L"\" | Cmd=\"" + cmdLineW + L"\" | " + injectDetail);
+        }
+        else if (created == FALSE)
+        {
+            WriteLog(
+                L"PROC",
+                L"[CreateProcessA] 建立目標子處理序失敗: App=\"" + appNameW +
+                L"\" | Cmd=\"" + cmdLineW + L"\" | GetLastError=" + std::to_wstring(createErr));
+        }
+
+        ::SetLastError(createErr);
+        return created;
+    }
+
     void InitializeRedirector(HMODULE hModule) noexcept
     {
         try
         {
+            g_hSelfModule = hModule;
             ::InitializeCriticalSection(&g_logCs);
             g_logCsInitialized = true;
 
-            const std::wstring dllDir = GetDllDirectoryPath(hModule);
-            if (dllDir.empty())
+            // 1. 以 ComRedirect.dll 自身所在絕對路徑為基準（不依賴目標程式工作目錄 CWD）
+            g_selfDllPath = GetModuleFullPath(g_hSelfModule);
+            g_selfDllDir = ExtractDirectoryWithSlash(g_selfDllPath);
+            if (g_selfDllPath.empty() || g_selfDllDir.empty())
             {
                 return;
             }
 
-            g_iniPath = dllDir + L"com_map.ini";
-            g_logsDir = dllDir + L"logs";
+            g_iniPath = g_selfDllDir + L"com_map.ini";
+            g_logsDir = g_selfDllDir + L"Logs";
+            ::CreateDirectoryW(g_logsDir.c_str(), nullptr);
 
+            const DWORD currentPid = ::GetCurrentProcessId();
+            const std::wstring exeName = GetCurrentExeBaseName();
+            g_logFilePath = g_logsDir + L"\\hook_log_" + exeName + L"_" + std::to_wstring(currentPid) + L".txt";
+
+            WriteLog(L"INFO", L"============================================================");
             WriteLog(
                 L"INFO",
-                L"============================================================");
-            WriteLog(
-                L"INFO",
-                L"ComRedirect.dll (x86) 載入成功 | 目標處理序 PID=" + std::to_wstring(::GetCurrentProcessId()));
+                L"ComRedirect.dll (x86) 載入成功 | 宿主=" + exeName +
+                L" | PID=" + std::to_wstring(currentPid) +
+                L" | DLL=" + g_selfDllPath);
 
-            // 1. 先載入 com_map.ini 對應規則
-            LoadComMappingsFromIni();
+            // 2. 載入 com_map.ini 的 [Mapping] 與 [ChildProcess] 設定
+            LoadConfigFromIni();
 
-            // 2. 初始化 MinHook 並掛鉤 kernel32.dll 的 CreateFileW 與 CreateFileA
+            // 3. 初始化 MinHook 並掛鉤 kernel32.dll 的 CreateFileW/A 與 CreateProcessW/A
             MH_STATUS status = ::MH_Initialize();
             if (status != MH_OK)
             {
-                WriteLog(
-                    L"ERROR",
-                    L"MH_Initialize 失敗，狀態碼=" + std::to_wstring(static_cast<int>(status)));
+                WriteLog(L"ERROR", L"MH_Initialize 失敗，狀態碼=" + std::to_wstring(static_cast<int>(status)));
                 return;
             }
             g_minHookInitialized = true;
 
-            // kernel32.dll 必定已載入於所有 Win32 處理序中，使用 GetModuleHandleW 不會觸發 Loader Lock
             HMODULE hKernel32 = ::GetModuleHandleW(L"kernel32.dll");
             if (hKernel32 == nullptr)
             {
@@ -750,35 +1187,49 @@ namespace
 
             LPVOID pTargetCreateFileW = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateFileW"));
             LPVOID pTargetCreateFileA = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateFileA"));
+            LPVOID pTargetCreateProcessW = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateProcessW"));
+            LPVOID pTargetCreateProcessA = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateProcessA"));
 
-            if (pTargetCreateFileW == nullptr || pTargetCreateFileA == nullptr)
+            if (pTargetCreateFileW == nullptr || pTargetCreateFileA == nullptr ||
+                pTargetCreateProcessW == nullptr || pTargetCreateProcessA == nullptr)
             {
-                WriteLog(L"ERROR", L"無法取得 CreateFileW 或 CreateFileA 函式位址");
+                WriteLog(L"ERROR", L"無法取得 kernel32 CreateFile/CreateProcess 函式位址");
                 return;
             }
 
-            MH_STATUS stW = ::MH_CreateHook(
+            MH_STATUS stFileW = ::MH_CreateHook(
                 pTargetCreateFileW,
                 reinterpret_cast<LPVOID>(&DetourCreateFileW),
                 reinterpret_cast<LPVOID*>(&g_fpCreateFileW));
-            if (stW != MH_OK)
-            {
-                WriteLog(L"ERROR", L"MH_CreateHook(CreateFileW) 失敗，狀態碼=" + std::to_wstring(static_cast<int>(stW)));
-                return;
-            }
-
-            MH_STATUS stA = ::MH_CreateHook(
+            MH_STATUS stFileA = ::MH_CreateHook(
                 pTargetCreateFileA,
                 reinterpret_cast<LPVOID>(&DetourCreateFileA),
                 reinterpret_cast<LPVOID*>(&g_fpCreateFileA));
-            if (stA != MH_OK)
+            MH_STATUS stProcW = ::MH_CreateHook(
+                pTargetCreateProcessW,
+                reinterpret_cast<LPVOID>(&DetourCreateProcessW),
+                reinterpret_cast<LPVOID*>(&g_fpCreateProcessW));
+            MH_STATUS stProcA = ::MH_CreateHook(
+                pTargetCreateProcessA,
+                reinterpret_cast<LPVOID>(&DetourCreateProcessA),
+                reinterpret_cast<LPVOID*>(&g_fpCreateProcessA));
+
+            if (stFileW != MH_OK || stFileA != MH_OK || stProcW != MH_OK || stProcA != MH_OK)
             {
-                WriteLog(L"ERROR", L"MH_CreateHook(CreateFileA) 失敗，狀態碼=" + std::to_wstring(static_cast<int>(stA)));
+                WriteLog(
+                    L"ERROR",
+                    L"MH_CreateHook 失敗 (CreateFileW=" + std::to_wstring(static_cast<int>(stFileW)) +
+                    L", CreateFileA=" + std::to_wstring(static_cast<int>(stFileA)) +
+                    L", CreateProcessW=" + std::to_wstring(static_cast<int>(stProcW)) +
+                    L", CreateProcessA=" + std::to_wstring(static_cast<int>(stProcA)) + L")");
                 return;
             }
 
             ::MH_QueueEnableHook(pTargetCreateFileW);
             ::MH_QueueEnableHook(pTargetCreateFileA);
+            ::MH_QueueEnableHook(pTargetCreateProcessW);
+            ::MH_QueueEnableHook(pTargetCreateProcessA);
+
             MH_STATUS stEnable = ::MH_ApplyQueued();
             if (stEnable != MH_OK)
             {
@@ -786,7 +1237,9 @@ namespace
                 return;
             }
 
-            WriteLog(L"INFO", L"MinHook 初始化完成，kernel32!CreateFileW 與 kernel32!CreateFileA 掛鉤已啟用");
+            WriteLog(
+                L"INFO",
+                L"MinHook 初始化完成，已啟用 kernel32!CreateFileW/A 與 kernel32!CreateProcessW/A 掛鉤");
         }
         catch (...)
         {
@@ -796,6 +1249,13 @@ namespace
 
     void ShutdownRedirector(LPVOID lpReserved) noexcept
     {
+        // 當 lpReserved != nullptr 代表目標處理序正在結束 (ExitProcess)：
+        // 嚴禁呼叫 MinHook 反初始化、搶鎖或等待任何執行緒/條件變數，直接返回避免 Loader Lock 死結導致子程式殘留背景
+        if (lpReserved != nullptr)
+        {
+            return;
+        }
+
         try
         {
             if (g_minHookInitialized)
@@ -806,17 +1266,14 @@ namespace
             }
             g_fpCreateFileW = nullptr;
             g_fpCreateFileA = nullptr;
+            g_fpCreateProcessW = nullptr;
+            g_fpCreateProcessA = nullptr;
 
-            // 僅在動態卸載 (FreeLibrary, lpReserved == nullptr) 時寫入卸載紀錄並釋放 CRITICAL_SECTION；
-            // 若為處理序結束 (ExitProcess, lpReserved != nullptr)，避免存取可能因背景執行緒強制結束而殘留的鎖
-            if (lpReserved == nullptr)
+            WriteLog(L"INFO", L"ComRedirect.dll 已安全停用 MinHook 並卸載");
+            if (g_logCsInitialized)
             {
-                WriteLog(L"INFO", L"ComRedirect.dll 已安全停用 MinHook 並卸載");
-                if (g_logCsInitialized)
-                {
-                    g_logCsInitialized = false;
-                    ::DeleteCriticalSection(&g_logCs);
-                }
+                g_logCsInitialized = false;
+                ::DeleteCriticalSection(&g_logCs);
             }
         }
         catch (...)

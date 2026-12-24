@@ -25,7 +25,7 @@ namespace ComRedirectUI
             _baseDir = AppContext.BaseDirectory;
             _iniPath = Path.Combine(_baseDir, "com_map.ini");
             _dllPath = Path.Combine(_baseDir, "ComRedirect.dll");
-            _logsDir = Path.Combine(_baseDir, "logs");
+            _logsDir = Path.Combine(_baseDir, "Logs");
         }
 
         private void ApplyWindowIcon()
@@ -135,12 +135,14 @@ namespace ComRedirectUI
             {
                 if (!File.Exists(_iniPath))
                 {
+                    txtChildTargets.Text = IniHelper.DefaultChildProcessTargets;
                     tsslStatus.Text = "尚未建立 com_map.ini，請設定目標設備程式與 COM Port 對應規則。";
                     return;
                 }
 
                 AppConfigData config = IniHelper.LoadConfig(_iniPath);
                 txtTargetExe.Text = config.TargetExePath;
+                txtChildTargets.Text = config.ChildProcessTargets;
                 chkMinimizeOnLaunch.Checked = config.MinimizeOnLaunch;
 
                 dgvMappings.Rows.Clear();
@@ -435,6 +437,7 @@ namespace ComRedirectUI
             var config = new AppConfigData
             {
                 TargetExePath = txtTargetExe.Text.Trim(),
+                ChildProcessTargets = txtChildTargets.Text.Trim(),
                 MinimizeOnLaunch = chkMinimizeOnLaunch.Checked
             };
             config.Mappings.AddRange(validRules);
@@ -473,66 +476,35 @@ namespace ComRedirectUI
 
         private void btnOpenLog_Click(object sender, EventArgs e)
         {
-            string todayLogPath = Path.Combine(_logsDir, DateTime.Now.ToString("dd") + ".log");
-            if (File.Exists(todayLogPath))
-            {
-                try
-                {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = "notepad.exe",
-                        Arguments = "\"" + todayLogPath + "\"",
-                        UseShellExecute = true
-                    });
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(
-                        this,
-                        $"無法開啟記事本檢視今日 Log 檔：\r\n{ex.Message}",
-                        "開啟失敗",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Error);
-                }
-                return;
-            }
-
-            // 若今日尚無紀錄但 logs 資料夾內已有其他日期的循環紀錄檔，開啟 logs 資料夾方便檢視
-            if (Directory.Exists(_logsDir) && Directory.GetFiles(_logsDir, "*.log").Length > 0)
+            if (!Directory.Exists(_logsDir))
             {
                 MessageBox.Show(
                     this,
-                    $"今日 ({DateTime.Now:MM/dd}) 尚未產生新的紀錄檔：\r\n{todayLogPath}\r\n\r\n即將為您開啟 logs 資料夾以檢視既有歷史紀錄。",
-                    "開啟 logs 資料夾",
+                    $"目前尚未建立 Logs 除錯紀錄資料夾：\r\n{_logsDir}\r\n\r\n請先點擊「啟動設備程式」，ComRedirect.dll 載入後即會自動建立此資料夾並依各處理序產生獨立紀錄檔 (hook_log_<程式名>_<PID>.txt)。",
+                    "尚無 Logs 資料夾",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
-                try
-                {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = "explorer.exe",
-                        Arguments = "\"" + _logsDir + "\"",
-                        UseShellExecute = true
-                    });
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(
-                        this,
-                        $"無法開啟 logs 資料夾：\r\n{ex.Message}",
-                        "開啟失敗",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Error);
-                }
                 return;
             }
 
-            MessageBox.Show(
-                this,
-                $"目前尚未產生今日的除錯紀錄檔：\r\n{todayLogPath}\r\n\r\n請先點擊「啟動設備程式」，ComRedirect.dll 載入後即會自動建立此檔案。",
-                "尚無 Log 檔案",
-                MessageBoxButtons.OK,
-                MessageBoxIcon.Information);
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = "\"" + _logsDir + "\"",
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    this,
+                    $"無法開啟 Logs 資料夾：\r\n{ex.Message}",
+                    "開啟失敗",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
         }
 
         private void btnLaunch_Click(object sender, EventArgs e)

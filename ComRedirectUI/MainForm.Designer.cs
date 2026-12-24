@@ -8,6 +8,9 @@ namespace ComRedirectUI
         private System.Windows.Forms.Label lblTargetExe;
         private System.Windows.Forms.TextBox txtTargetExe;
         private System.Windows.Forms.Button btnBrowseExe;
+        private System.Windows.Forms.Label lblChildTargets;
+        private System.Windows.Forms.TextBox txtChildTargets;
+        private System.Windows.Forms.Label lblChildTargetsHint;
 
         private System.Windows.Forms.GroupBox grpScan;
         private System.Windows.Forms.ListBox lstDetectedPorts;
@@ -53,6 +56,9 @@ namespace ComRedirectUI
             this.lblTargetExe = new System.Windows.Forms.Label();
             this.txtTargetExe = new System.Windows.Forms.TextBox();
             this.btnBrowseExe = new System.Windows.Forms.Button();
+            this.lblChildTargets = new System.Windows.Forms.Label();
+            this.txtChildTargets = new System.Windows.Forms.TextBox();
+            this.lblChildTargetsHint = new System.Windows.Forms.Label();
             this.grpScan = new System.Windows.Forms.GroupBox();
             this.lstDetectedPorts = new System.Windows.Forms.ListBox();
             this.btnRefreshPorts = new System.Windows.Forms.Button();
@@ -91,9 +97,12 @@ namespace ComRedirectUI
             this.grpTarget.Controls.Add(this.lblTargetExe);
             this.grpTarget.Controls.Add(this.txtTargetExe);
             this.grpTarget.Controls.Add(this.btnBrowseExe);
+            this.grpTarget.Controls.Add(this.lblChildTargets);
+            this.grpTarget.Controls.Add(this.txtChildTargets);
+            this.grpTarget.Controls.Add(this.lblChildTargetsHint);
             this.grpTarget.Location = new System.Drawing.Point(14, 12);
             this.grpTarget.Name = "grpTarget";
-            this.grpTarget.Size = new System.Drawing.Size(792, 68);
+            this.grpTarget.Size = new System.Drawing.Size(792, 106);
             this.grpTarget.TabIndex = 0;
             this.grpTarget.TabStop = false;
             this.grpTarget.Text = "1. 目標 32 位元 (x86) 設備程式";
@@ -127,6 +136,33 @@ namespace ComRedirectUI
             this.btnBrowseExe.UseVisualStyleBackColor = true;
             this.btnBrowseExe.Click += new System.EventHandler(this.btnBrowseExe_Click);
             // 
+            // lblChildTargets
+            // 
+            this.lblChildTargets.AutoSize = true;
+            this.lblChildTargets.Location = new System.Drawing.Point(14, 68);
+            this.lblChildTargets.Name = "lblChildTargets";
+            this.lblChildTargets.Size = new System.Drawing.Size(80, 16);
+            this.lblChildTargets.TabIndex = 3;
+            this.lblChildTargets.Text = "子程式追蹤：";
+            // 
+            // txtChildTargets
+            // 
+            this.txtChildTargets.Location = new System.Drawing.Point(106, 65);
+            this.txtChildTargets.Name = "txtChildTargets";
+            this.txtChildTargets.Size = new System.Drawing.Size(270, 24);
+            this.txtChildTargets.TabIndex = 4;
+            this.txtChildTargets.Text = "gpd4303s";
+            // 
+            // lblChildTargetsHint
+            // 
+            this.lblChildTargetsHint.AutoSize = true;
+            this.lblChildTargetsHint.ForeColor = System.Drawing.Color.DimGray;
+            this.lblChildTargetsHint.Location = new System.Drawing.Point(386, 68);
+            this.lblChildTargetsHint.Name = "lblChildTargetsHint";
+            this.lblChildTargetsHint.Size = new System.Drawing.Size(344, 16);
+            this.lblChildTargetsHint.TabIndex = 5;
+            this.lblChildTargetsHint.Text = "逗號分隔關鍵字（如 gpd4303s,putty）；留空則不追蹤子處理序";
+            // 
             // grpScan
             // 
             this.grpScan.Anchor = ((System.Windows.Forms.AnchorStyles)(((System.Windows.Forms.AnchorStyles.Top | System.Windows.Forms.AnchorStyles.Left)
@@ -134,7 +170,7 @@ namespace ComRedirectUI
             this.grpScan.Controls.Add(this.lstDetectedPorts);
             this.grpScan.Controls.Add(this.btnRefreshPorts);
             this.grpScan.Controls.Add(this.lblScanStatus);
-            this.grpScan.Location = new System.Drawing.Point(14, 88);
+            this.grpScan.Location = new System.Drawing.Point(14, 126);
             this.grpScan.Name = "grpScan";
             this.grpScan.Size = new System.Drawing.Size(792, 134);
             this.grpScan.TabIndex = 1;
@@ -181,7 +217,7 @@ namespace ComRedirectUI
             | System.Windows.Forms.AnchorStyles.Right)));
             this.grpMappings.Controls.Add(this.flpMappingBar);
             this.grpMappings.Controls.Add(this.dgvMappings);
-            this.grpMappings.Location = new System.Drawing.Point(14, 230);
+            this.grpMappings.Location = new System.Drawing.Point(14, 268);
             this.grpMappings.Name = "grpMappings";
             this.grpMappings.Size = new System.Drawing.Size(792, 266);
             this.grpMappings.TabIndex = 2;
@@ -332,7 +368,7 @@ namespace ComRedirectUI
             // 
             this.chkMinimizeOnLaunch.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Left)));
             this.chkMinimizeOnLaunch.AutoSize = true;
-            this.chkMinimizeOnLaunch.Location = new System.Drawing.Point(18, 514);
+            this.chkMinimizeOnLaunch.Location = new System.Drawing.Point(18, 552);
             this.chkMinimizeOnLaunch.Name = "chkMinimizeOnLaunch";
             this.chkMinimizeOnLaunch.Size = new System.Drawing.Size(198, 20);
             this.chkMinimizeOnLaunch.TabIndex = 3;
@@ -342,7 +378,7 @@ namespace ComRedirectUI
             // btnSaveConfig
             // 
             this.btnSaveConfig.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right)));
-            this.btnSaveConfig.Location = new System.Drawing.Point(398, 505);
+            this.btnSaveConfig.Location = new System.Drawing.Point(398, 543);
             this.btnSaveConfig.Name = "btnSaveConfig";
             this.btnSaveConfig.Size = new System.Drawing.Size(108, 38);
             this.btnSaveConfig.TabIndex = 4;
@@ -353,11 +389,11 @@ namespace ComRedirectUI
             // btnOpenLog
             // 
             this.btnOpenLog.Anchor = ((System.Windows.Forms.AnchorStyles)((System.Windows.Forms.AnchorStyles.Bottom | System.Windows.Forms.AnchorStyles.Right)));
-            this.btnOpenLog.Location = new System.Drawing.Point(514, 505);
+            this.btnOpenLog.Location = new System.Drawing.Point(514, 543);
             this.btnOpenLog.Name = "btnOpenLog";
             this.btnOpenLog.Size = new System.Drawing.Size(114, 38);
             this.btnOpenLog.TabIndex = 5;
-            this.btnOpenLog.Text = "開啟 Log 檔";
+            this.btnOpenLog.Text = "開啟 Logs";
             this.btnOpenLog.UseVisualStyleBackColor = true;
             this.btnOpenLog.Click += new System.EventHandler(this.btnOpenLog_Click);
             // 
@@ -368,7 +404,7 @@ namespace ComRedirectUI
             this.btnLaunch.FlatStyle = System.Windows.Forms.FlatStyle.Flat;
             this.btnLaunch.Font = new System.Drawing.Font("Microsoft JhengHei UI", 10F, System.Drawing.FontStyle.Bold, System.Drawing.GraphicsUnit.Point, ((byte)(136)));
             this.btnLaunch.ForeColor = System.Drawing.Color.White;
-            this.btnLaunch.Location = new System.Drawing.Point(636, 505);
+            this.btnLaunch.Location = new System.Drawing.Point(636, 543);
             this.btnLaunch.Name = "btnLaunch";
             this.btnLaunch.Size = new System.Drawing.Size(170, 38);
             this.btnLaunch.TabIndex = 6;
@@ -380,7 +416,7 @@ namespace ComRedirectUI
             // 
             this.statusStripMain.Items.AddRange(new System.Windows.Forms.ToolStripItem[] {
             this.tsslStatus});
-            this.statusStripMain.Location = new System.Drawing.Point(0, 553);
+            this.statusStripMain.Location = new System.Drawing.Point(0, 591);
             this.statusStripMain.Name = "statusStripMain";
             this.statusStripMain.Size = new System.Drawing.Size(820, 22);
             this.statusStripMain.TabIndex = 7;
@@ -396,7 +432,7 @@ namespace ComRedirectUI
             // 
             this.AutoScaleDimensions = new System.Drawing.SizeF(7F, 16F);
             this.AutoScaleMode = System.Windows.Forms.AutoScaleMode.Font;
-            this.ClientSize = new System.Drawing.Size(820, 575);
+            this.ClientSize = new System.Drawing.Size(820, 613);
             this.Controls.Add(this.grpTarget);
             this.Controls.Add(this.grpScan);
             this.Controls.Add(this.grpMappings);
@@ -406,7 +442,7 @@ namespace ComRedirectUI
             this.Controls.Add(this.btnLaunch);
             this.Controls.Add(this.statusStripMain);
             this.Font = new System.Drawing.Font("Microsoft JhengHei UI", 9F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Point, ((byte)(136)));
-            this.MinimumSize = new System.Drawing.Size(820, 540);
+            this.MinimumSize = new System.Drawing.Size(820, 580);
             this.Name = "MainForm";
             this.StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen;
             this.Text = "ComPortMapper";

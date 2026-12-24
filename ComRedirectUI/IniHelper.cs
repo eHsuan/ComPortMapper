@@ -14,6 +14,7 @@ namespace ComRedirectUI
     {
         public string TargetExePath { get; set; } = string.Empty;
         public bool MinimizeOnLaunch { get; set; } = false;
+        public string ChildProcessTargets { get; set; } = IniHelper.DefaultChildProcessTargets;
         public List<ComMappingRule> Mappings { get; } = new List<ComMappingRule>();
     }
 
@@ -23,10 +24,14 @@ namespace ComRedirectUI
     /// </summary>
     public static class IniHelper
     {
+        public const string DefaultChildProcessTargets = "gpd4303s";
+
         private const string SectionSettings = "Settings";
+        private const string SectionChildProcess = "ChildProcess";
         private const string SectionMapping = "Mapping";
         private const string KeyTargetExe = "TargetExe";
         private const string KeyMinimizeOnLaunch = "MinimizeOnLaunch";
+        private const string KeyTargets = "Targets";
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -104,6 +109,9 @@ namespace ComRedirectUI
             WriteKeyOrThrow(SectionSettings, KeyTargetExe, config.TargetExePath ?? string.Empty, fullIniPath);
             WriteKeyOrThrow(SectionSettings, KeyMinimizeOnLaunch, config.MinimizeOnLaunch ? "1" : "0", fullIniPath);
 
+            // 寫入 [ChildProcess] 白名單關鍵字（逗號分隔；留空則不追蹤任何子處理序）
+            WriteKeyOrThrow(SectionChildProcess, KeyTargets, (config.ChildProcessTargets ?? string.Empty).Trim(), fullIniPath);
+
             // 先清空舊的 [Mapping] 區段，避免刪除過的舊規則殘留於檔案中
             if (!WritePrivateProfileStringW(SectionMapping, null, null, fullIniPath))
             {
@@ -145,6 +153,9 @@ namespace ComRedirectUI
             data.MinimizeOnLaunch =
                 string.Equals(minFlag, "1", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(minFlag, "true", StringComparison.OrdinalIgnoreCase);
+
+            // 讀取 [ChildProcess] Targets（舊設定檔若無此鍵則帶入預設值 gpd4303s；若已明確設為空值則保留空白）
+            data.ChildProcessTargets = ReadStringValue(SectionChildProcess, KeyTargets, DefaultChildProcessTargets, fullIniPath);
 
             // 讀取整個 [Mapping] 區段（以 '\0' 分隔每行 Key=Value，結尾為雙 '\0'）
             int bufferSize = 4096;
