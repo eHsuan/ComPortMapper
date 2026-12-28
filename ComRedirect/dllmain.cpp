@@ -63,10 +63,15 @@ namespace
         LPSTARTUPINFOA lpStartupInfo,
         LPPROCESS_INFORMATION lpProcessInformation);
 
+    using WinExec_t = UINT(WINAPI*)(
+        LPCSTR lpCmdLine,
+        UINT uCmdShow);
+
     CreateFileW_t g_fpCreateFileW = nullptr;
     CreateFileA_t g_fpCreateFileA = nullptr;
     CreateProcessW_t g_fpCreateProcessW = nullptr;
     CreateProcessA_t g_fpCreateProcessA = nullptr;
+    WinExec_t g_fpWinExec = nullptr;
 
     // DLL 自身模組控制代碼與基準路徑（不依賴目標程式目前工作目錄 CWD）
     HMODULE g_hSelfModule = nullptr;
@@ -1007,6 +1012,10 @@ namespace
 
         if (!ShouldInjectChildProcess(appNameW, cmdLineW))
         {
+            ScopedCreateProcessGuard guard;
+            WriteLog(
+                L"PROC-SKIP",
+                L"[CreateProcessW] 未命中白名單放行 | App=\"" + appNameW + L"\" | Cmd=\"" + cmdLineW + L"\"");
             return g_fpCreateProcessW(
                 lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
                 bInheritHandles, dwCreationFlags, lpEnvironment, lpCurrentDirectory,
@@ -1084,6 +1093,10 @@ namespace
 
         if (!ShouldInjectChildProcess(appNameW, cmdLineW))
         {
+            ScopedCreateProcessGuard guard;
+            WriteLog(
+                L"PROC-SKIP",
+                L"[CreateProcessA] 未命中白名單放行 | App=\"" + appNameW + L"\" | Cmd=\"" + cmdLineW + L"\"");
             return g_fpCreateProcessA(
                 lpApplicationName, lpCommandLine, lpProcessAttributes, lpThreadAttributes,
                 bInheritHandles, dwCreationFlags, lpEnvironment, lpCurrentDirectory,
@@ -1133,6 +1146,94 @@ namespace
 
         ::SetLastError(createErr);
         return created;
+    }
+
+    // WinExec 攔截處理函式（專治 Visual FoxPro 9.0 的 RUN /N 等舊版啟動路徑，避免繞過 CreateProcessA/W）
+    UINT WINAPI DetourWinExec(LPCSTR lpCmdLine, UINT uCmdShow)
+    {
+        if (g_inCreateProcessHook || lpCmdLine == nullptr || lpCmdLine[0] == '\0')
+        {
+            return g_fpWinExec(lpCmdLine, uCmdShow);
+        }
+
+        const std::wstring cmdLineW = AnsiToWide(lpCmdLine);
+        if (!ShouldInjectChildProcess(std::wstring(), cmdLineW))
+        {
+            ScopedCreateProcessGuard guard;
+            WriteLog(L"PROC-SKIP", L"[WinExec] 未命中白名單放行 | Cmd=\"" + cmdLineW + L"\"");
+            return g_fpWinExec(lpCmdLine, uCmdShow);
+        }
+
+        ScopedCreateProcessGuard guard;
+
+        // CreateProcessA 需要可寫入的命令列緩衝區
+        const size_t cmdLen = std::strlen(lpCmdLine);
+        std::vector<char> mutableCmd(lpCmdLine, lpCmdLine + cmdLen + 1);
+
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = static_cast<WORD>(uCmdShow);
+
+        PROCESS_INFORMATION pi{};
+        BOOL created = g_fpCreateProcessA(
+            nullptr,
+            mutableCmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_SUSPENDED,
+            nullptr,
+            nullptr,
+            &si,
+            &pi);
+
+        const DWORD createErr = ::GetLastError();
+
+        if (created != FALSE)
+        {
+            std::wstring injectDetail;
+            InjectSelfIntoChildProcess(pi.hProcess, injectDetail);
+
+            if (pi.hThread != nullptr)
+            {
+                ::ResumeThread(pi.hThread);
+                ::CloseHandle(pi.hThread);
+            }
+            if (pi.hProcess != nullptr)
+            {
+                // WinExec 本身不向呼叫端回傳 hProcess/hThread，此處為本函式自行建立之控制代碼，須關閉以防洩漏
+                ::CloseHandle(pi.hProcess);
+            }
+
+            WriteLog(
+                L"PROC",
+                L"[WinExec] 攔截子處理序: PID=" + std::to_wstring(pi.dwProcessId) +
+                L" | Cmd=\"" + cmdLineW + L"\" | " + injectDetail);
+
+            ::SetLastError(createErr);
+            return 33; // WinExec 成功規範：回傳值必須大於 31
+        }
+
+        WriteLog(
+            L"PROC",
+            L"[WinExec] 建立目標子處理序失敗: Cmd=\"" + cmdLineW +
+            L"\" | GetLastError=" + std::to_wstring(createErr));
+
+        ::SetLastError(createErr);
+        if (createErr == ERROR_FILE_NOT_FOUND)
+        {
+            return 2; // ERROR_FILE_NOT_FOUND
+        }
+        if (createErr == ERROR_PATH_NOT_FOUND)
+        {
+            return 3; // ERROR_PATH_NOT_FOUND
+        }
+        if (createErr == ERROR_BAD_EXE_FORMAT)
+        {
+            return 11; // ERROR_BAD_FORMAT
+        }
+        return 0;
     }
 
     void InitializeRedirector(HMODULE hModule) noexcept
@@ -1185,15 +1286,46 @@ namespace
                 return;
             }
 
-            LPVOID pTargetCreateFileW = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateFileW"));
-            LPVOID pTargetCreateFileA = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateFileA"));
-            LPVOID pTargetCreateProcessW = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateProcessW"));
-            LPVOID pTargetCreateProcessA = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateProcessA"));
+            // 優先掛鉤更底層的 KernelBase.dll（Windows 7/10/11 皆內建）：
+            // 可同時涵蓋 kernel32 轉跳、shell32!ShellExecute/ShellExecuteEx、WScript.Shell 與 api-ms-win-core-* 路徑
+            HMODULE hKernelBase = ::GetModuleHandleW(L"KernelBase.dll");
+            HMODULE hCoreModule = hKernel32;
+            const wchar_t* coreModuleName = L"kernel32.dll";
+
+            LPVOID pTargetCreateFileW = nullptr;
+            LPVOID pTargetCreateFileA = nullptr;
+            LPVOID pTargetCreateProcessW = nullptr;
+            LPVOID pTargetCreateProcessA = nullptr;
+
+            if (hKernelBase != nullptr)
+            {
+                LPVOID kbFileW = reinterpret_cast<LPVOID>(::GetProcAddress(hKernelBase, "CreateFileW"));
+                LPVOID kbFileA = reinterpret_cast<LPVOID>(::GetProcAddress(hKernelBase, "CreateFileA"));
+                LPVOID kbProcW = reinterpret_cast<LPVOID>(::GetProcAddress(hKernelBase, "CreateProcessW"));
+                LPVOID kbProcA = reinterpret_cast<LPVOID>(::GetProcAddress(hKernelBase, "CreateProcessA"));
+                if (kbFileW != nullptr && kbFileA != nullptr && kbProcW != nullptr && kbProcA != nullptr)
+                {
+                    hCoreModule = hKernelBase;
+                    coreModuleName = L"KernelBase.dll";
+                    pTargetCreateFileW = kbFileW;
+                    pTargetCreateFileA = kbFileA;
+                    pTargetCreateProcessW = kbProcW;
+                    pTargetCreateProcessA = kbProcA;
+                }
+            }
+
+            if (hCoreModule == hKernel32)
+            {
+                pTargetCreateFileW = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateFileW"));
+                pTargetCreateFileA = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateFileA"));
+                pTargetCreateProcessW = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateProcessW"));
+                pTargetCreateProcessA = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "CreateProcessA"));
+            }
 
             if (pTargetCreateFileW == nullptr || pTargetCreateFileA == nullptr ||
                 pTargetCreateProcessW == nullptr || pTargetCreateProcessA == nullptr)
             {
-                WriteLog(L"ERROR", L"無法取得 kernel32 CreateFile/CreateProcess 函式位址");
+                WriteLog(L"ERROR", L"無法取得 CreateFile/CreateProcess 函式位址");
                 return;
             }
 
@@ -1230,6 +1362,26 @@ namespace
             ::MH_QueueEnableHook(pTargetCreateProcessW);
             ::MH_QueueEnableHook(pTargetCreateProcessA);
 
+            // 一併掛鉤 kernel32!WinExec（支援 VFP9 RUN /N 等舊版啟動路徑）
+            bool winExecHooked = false;
+            LPVOID pTargetWinExec = reinterpret_cast<LPVOID>(::GetProcAddress(hKernel32, "WinExec"));
+            if (pTargetWinExec != nullptr)
+            {
+                MH_STATUS stWinExec = ::MH_CreateHook(
+                    pTargetWinExec,
+                    reinterpret_cast<LPVOID>(&DetourWinExec),
+                    reinterpret_cast<LPVOID*>(&g_fpWinExec));
+                if (stWinExec == MH_OK)
+                {
+                    ::MH_QueueEnableHook(pTargetWinExec);
+                    winExecHooked = true;
+                }
+                else
+                {
+                    WriteLog(L"WARN", L"MH_CreateHook(WinExec) 失敗，狀態碼=" + std::to_wstring(static_cast<int>(stWinExec)));
+                }
+            }
+
             MH_STATUS stEnable = ::MH_ApplyQueued();
             if (stEnable != MH_OK)
             {
@@ -1239,7 +1391,9 @@ namespace
 
             WriteLog(
                 L"INFO",
-                L"MinHook 初始化完成，已啟用 kernel32!CreateFileW/A 與 kernel32!CreateProcessW/A 掛鉤");
+                std::wstring(L"MinHook 初始化完成，已啟用 ") + coreModuleName +
+                L"!CreateFileW/A、CreateProcessW/A" +
+                (winExecHooked ? L" 與 kernel32!WinExec 掛鉤" : L" 掛鉤"));
         }
         catch (...)
         {
@@ -1268,6 +1422,7 @@ namespace
             g_fpCreateFileA = nullptr;
             g_fpCreateProcessW = nullptr;
             g_fpCreateProcessA = nullptr;
+            g_fpWinExec = nullptr;
 
             WriteLog(L"INFO", L"ComRedirect.dll 已安全停用 MinHook 並卸載");
             if (g_logCsInitialized)
